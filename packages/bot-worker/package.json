@@ -32,7 +32,7 @@
     "wrangler": "4.159.0"
   },
   "dependencies": {
-    "hono": "^4.13.14",
+    "hono": "^5.0.0",
     "ipaddr.js": "^2.5.0"
   }
 }
