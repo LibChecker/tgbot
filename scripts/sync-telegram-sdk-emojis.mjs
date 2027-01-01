@@ -1,3 +1,4 @@
+import { throws } from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +7,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { gunzipSync, gzipSync } from "node:zlib";
 import sharp from "sharp";
 
 import { BUILD_FEATURE_ICON_NAMES } from "../packages/shared/src/build-feature-icons.js";
@@ -115,10 +117,9 @@ const remoteState = shouldReadRemoteState
     stickersBySet: new Map(),
   };
 const remoteCounts = remoteState.counts;
-const refreshedManifest = shouldReadRemoteState ? refreshManifestFromRemote(manifest, sourceIcons, remoteState) : manifest;
 const plan = buildSyncPlan({
   sourceIcons,
-  manifest: refreshedManifest,
+  manifest,
   remoteSetInfos: remoteState.sets,
   remoteSetStickers: remoteState.stickersBySet,
   botUsername: username,
@@ -133,7 +134,7 @@ printPlan(plan, {
 });
 
 if (!dryRun) {
-  const updatedManifest = await executePlan(botToken, ownerId, refreshedManifest, plan, {
+  const updatedManifest = await executePlan(botToken, ownerId, manifest, plan, {
     onUpdate: kvConfig ? async (nextManifest) => {
       await writeKvManifest(kvConfig, nextManifest);
     } : null,
@@ -144,44 +145,12 @@ if (!dryRun) {
   }
 }
 
-function refreshManifestFromRemote(manifest, sourceIcons, remoteState) {
-  const refreshed = normalizeManifest(manifest);
-  const remoteSets = remoteState?.sets || [];
-  const stickersBySet = remoteState?.stickersBySet || new Map();
-  let iconIndex = 0;
-
-  for (const set of remoteSets) {
-    const stickers = stickersBySet.get(set.name) || [];
-    if (!isRemoteSetCurrentFormat(stickers)) {
-      continue;
-    }
-    for (const sticker of stickers) {
-      const icon = sourceIcons[iconIndex];
-      iconIndex += 1;
-      if (!icon) {
-        break;
-      }
-
-      if (!hasCustomEmojiId(sticker)) {
-        continue;
-      }
-
-      const previous = refreshed.icons[icon.name] || {};
-      if (previous.stickerFileId || previous.customEmojiId) {
-        continue;
-      }
-      refreshed.icons[icon.name] = {
-        setName: set.name,
-        stickerFileId: sticker.file_id,
-        customEmojiId: sticker.custom_emoji_id,
-        sha256: "",
-        updatedAt: previous.updatedAt || new Date().toISOString(),
-      };
-    }
-  }
-
-  refreshed.sets = summarizeSets(refreshed);
-  return refreshed;
+// The order of sets and icons can change between runs. Only a saved identity
+// can authorize replacing an existing sticker, never its array position.
+function findRemoteSticker(stickers, entry) {
+  return stickers?.find((sticker) => entry.customEmojiId
+    ? sticker.custom_emoji_id === entry.customEmojiId
+    : entry.stickerFileId && sticker.file_id === entry.stickerFileId);
 }
 
 function isRemoteStickerCurrentFormat(sticker) {
@@ -214,63 +183,38 @@ function buildSyncPlan({
   const sets = new Map(scopedRemoteSetInfos.map((set) => [set.name, { ...set }]));
   const counts = new Map([...(remoteCounts || [])].filter(([setName]) => isScopedSetName(setName)));
   const actions = [];
-  const replaceCursors = new Map();
+  const claimed = new Set();
   const resetSetNames = new Set();
   const hasRemoteObservations = remoteSetStickersForSetBase.size > 0;
-  const hasRemoteSetState = (setName) => remoteSetStickersForSetBase.has(setName) || false;
   for (const [setName, stickers] of remoteSetStickersForSetBase) {
     if (Array.isArray(stickers) && !isRemoteSetCurrentFormat(stickers)) {
       resetSetNames.add(setName);
       counts.set(setName, 0);
     }
   }
-  const isCurrentRemoteSet = (setName) => hasRemoteSetState(setName) && !resetSetNames.has(setName) && isRemoteSetCurrentFormat(remoteSetStickersForSetBase.get(setName));
-  const remoteSetHasSticker = (setName, stickerFileId) => {
-    if (!hasRemoteObservations || !stickerFileId) {
-      return true;
-    }
-    if (resetSetNames.has(setName)) {
-      return false;
-    }
-    const stickers = remoteSetStickersForSetBase.get(setName);
-    return Array.isArray(stickers) && stickers.some((sticker) => sticker?.file_id === stickerFileId);
-  };
-  const isWritableSet = (setName) => !hasRemoteSetState(setName) || resetSetNames.has(setName) || remoteSetStickersForSetBase.get(setName) === null || isCurrentRemoteSet(setName);
-
   for (const icon of sourceIcons) {
-    const current = scopedManifest.icons[icon.name];
-    const currentStickerExists = remoteSetHasSticker(current?.setName, current?.stickerFileId);
-    if (current?.customEmojiId && current.sha256 === icon.sha256 && (!hasRemoteObservations || isCurrentRemoteSet(current.setName)) && currentStickerExists) {
+    let current = scopedManifest.icons[icon.name];
+    if (current && hasRemoteObservations) {
+      const remote = !resetSetNames.has(current.setName)
+        && findRemoteSticker(remoteSetStickersForSetBase.get(current.setName), current);
+      if (remote && hasCustomEmojiId(remote) && !claimed.has(remote.custom_emoji_id)) {
+        claimed.add(remote.custom_emoji_id);
+        current = { ...current, stickerFileId: remote.file_id, customEmojiId: remote.custom_emoji_id };
+      } else {
+        current = null;
+      }
+    }
+    if (current?.customEmojiId && current.sha256 === icon.sha256) {
       actions.push({ type: "keep", icon, current });
       continue;
     }
-
-    if (current?.stickerFileId && current.setName && (!hasRemoteObservations || isCurrentRemoteSet(current.setName)) && currentStickerExists) {
+    if (current?.stickerFileId && current.setName) {
       actions.push({ type: "replace", icon, current, setName: current.setName });
       continue;
     }
 
-    const set = selectWritableSet({ sets, counts, botUsername, setBase, setTitle, isWritableSet });
-    const remoteStickers = resetSetNames.has(set.name) ? [] : remoteSetStickersForSetBase.get(set.name) || [];
-    const hasRemoteSet = !resetSetNames.has(set.name) && remoteSetStickersForSetBase.has(set.name) && remoteSetStickersForSetBase.get(set.name) !== null;
-    const replaceCursor = replaceCursors.get(set.name) || 0;
-    if (replaceCursor < remoteStickers.length) {
-      const sticker = remoteStickers[replaceCursor];
-      actions.push({
-        type: "replace",
-        icon,
-        setName: set.name,
-        setTitle: set.title,
-        current: {
-          setName: set.name,
-          stickerFileId: sticker.file_id,
-          customEmojiId: sticker.custom_emoji_id,
-        },
-      });
-      replaceCursors.set(set.name, replaceCursor + 1);
-      continue;
-    }
-
+    const set = selectWritableSet({ sets, counts, botUsername, setBase, setTitle });
+    const hasRemoteSet = !resetSetNames.has(set.name) && Array.isArray(remoteSetStickersForSetBase.get(set.name));
     actions.push({
       type: counts.get(set.name) > 0 || hasRemoteSet ? "add" : "create",
       icon,
@@ -280,7 +224,7 @@ function buildSyncPlan({
     counts.set(set.name, (counts.get(set.name) || 0) + 1);
   }
 
-  return { actions, sets: [...sets.values()], resetSetNames: [...resetSetNames] };
+  return { actions, sets: [...sets.values()], resetSetNames: [...resetSetNames], countsBefore: remoteCounts };
 }
 
 function clearResetSetEntries(manifest, resetSetNames) {
@@ -298,11 +242,8 @@ function clearResetSetEntries(manifest, resetSetNames) {
   return cleared;
 }
 
-function selectWritableSet({ sets, counts, botUsername, setBase, setTitle, isWritableSet = () => true }) {
+function selectWritableSet({ sets, counts, botUsername, setBase, setTitle }) {
   for (const set of sets.values()) {
-    if (!isWritableSet(set.name)) {
-      continue;
-    }
     if ((counts.get(set.name) || 0) < SET_CAPACITY) {
       return set;
     }
@@ -321,6 +262,23 @@ async function executePlan(botToken, ownerId, manifest, plan, { onUpdate } = {})
   let updated = normalizeManifest(manifest);
   updated.sets = plan.sets;
 
+  // Fail before changing any Telegram set if even one input cannot be rendered.
+  const files = new Map();
+  const counts = new Map(plan.countsBefore);
+  for (const action of plan.actions) {
+    if (action.type === "keep") {
+      updated.icons[action.icon.name] = action.current;
+      continue;
+    }
+    try {
+      files.set(action.icon.name, await renderStickerFile(action.icon));
+    } catch (error) {
+      logStickerFailure(action, null, "render", error);
+      throw error;
+    }
+  }
+  process.stdout.write(`Validated ${files.size} ${stickerFormat} sticker files before sync.\n`);
+
   for (const setName of plan.resetSetNames || []) {
     await callTelegramJson(botToken, "deleteStickerSet", { name: setName });
   }
@@ -332,64 +290,33 @@ async function executePlan(botToken, ownerId, manifest, plan, { onUpdate } = {})
     }
   }
 
-  for (const action of plan.actions) {
+  for (const [index, action] of plan.actions.entries()) {
     if (action.type === "keep") {
-      updated.icons[action.icon.name] = action.current;
       continue;
     }
 
-    const stickerFile = await renderStickerFile(action.icon);
-    const inputSticker = buildInputSticker(action.icon.name, stickerFile.name);
-    const addSticker = async () => {
-      await callTelegramMultipart(botToken, "addStickerToSet", {
-        user_id: ownerId,
-        name: action.setName,
-        sticker: inputSticker,
-      }, [stickerFile]);
-      return getStickerAt(botToken, action.setName, -1, action.icon.name);
-    };
-    let sticker;
-
-    if (action.type === "create") {
-      await callTelegramMultipart(botToken, "createNewStickerSet", {
-        user_id: ownerId,
-        name: action.setName,
-        title: action.setTitle,
-        sticker_type: "custom_emoji",
-        stickers: [inputSticker],
-      }, [stickerFile]);
-      sticker = await getStickerAt(botToken, action.setName, 0, action.icon.name);
-    } else if (action.type === "add") {
-      sticker = await addSticker();
-    } else if (action.type === "replace") {
-      const before = await callTelegramJson(botToken, "getStickerSet", { name: action.setName });
-      const index = before.stickers.findIndex((item) => item.file_id === action.current.stickerFileId);
-      if (index < 0) {
-        sticker = await addSticker();
-      } else {
-        try {
-          await callTelegramJson(botToken, "deleteStickerFromSet", { sticker: action.current.stickerFileId });
-        } catch (error) {
-          if (!isTelegramStickerAlreadyDeletedError(error)) {
-            throw error;
-          }
-        }
-        sticker = await addSticker();
-        await callTelegramJson(botToken, "setStickerPositionInSet", { sticker: sticker.file_id, position: index });
-        sticker = await getStickerAt(botToken, action.setName, index, action.icon.name);
+    const file = files.get(action.icon.name);
+    let stage = "telegram";
+    try {
+      const count = counts.get(action.setName) || 0;
+      const { sticker, size } = await uploadSticker(botToken, ownerId, action, file, count);
+      counts.set(action.setName, size);
+      updated.icons[action.icon.name] = {
+        setName: action.setName,
+        stickerFileId: sticker.file_id,
+        customEmojiId: sticker.custom_emoji_id,
+        sha256: action.icon.sha256,
+        updatedAt: new Date().toISOString(),
+      };
+      updated.sets = summarizeSets(updated);
+      stage = "kv";
+      if (onUpdate) {
+        await onUpdate(updated);
       }
-    }
-
-    updated.icons[action.icon.name] = {
-      setName: action.setName,
-      stickerFileId: sticker.file_id,
-      customEmojiId: sticker.custom_emoji_id,
-      sha256: action.icon.sha256,
-      updatedAt: new Date().toISOString(),
-    };
-    updated.sets = summarizeSets(updated);
-    if (onUpdate) {
-      await onUpdate(updated);
+      process.stdout.write(`[${index + 1}/${plan.actions.length}] ${action.type} ${action.icon.name} in ${action.setName}\n`);
+    } catch (error) {
+      logStickerFailure(action, file, stage, error);
+      throw error;
     }
   }
 
@@ -397,25 +324,52 @@ async function executePlan(botToken, ownerId, manifest, plan, { onUpdate } = {})
   return updated;
 }
 
-async function getStickerAt(botToken, setName, index, iconName = "") {
-  const label = iconName || `index ${index}`;
-  for (let attempt = 0; attempt <= CUSTOM_EMOJI_READY_RETRIES; attempt += 1) {
-    const set = await callTelegramJson(botToken, "getStickerSet", { name: setName });
-    const stickers = set.stickers || [];
-    const sticker = stickers[index < 0 ? stickers.length + index : index];
-    if (!sticker) {
-      fail(`Sticker set ${setName} did not contain the expected sticker for ${label}.`);
+function logStickerFailure(action, file, stage, error) {
+  process.stderr.write(`Sticker sync failed: ${JSON.stringify({
+    stage, action: action.type, icon: action.icon.name, set: action.setName,
+    format: stickerFormat, filename: file?.filename, bytes: file?.data.length,
+    method: error.method, status: error.status,
+  })}\n`);
+}
+
+async function uploadSticker(botToken, ownerId, action, file, count) {
+  const fields = { user_id: ownerId, name: action.setName };
+  const sticker = buildInputSticker(action.icon.name, file.name);
+  let index = count;
+  if (action.type === "create") {
+    await callTelegramMultipart(botToken, "createNewStickerSet", {
+      ...fields, title: action.setTitle, sticker_type: "custom_emoji", stickers: [sticker],
+    }, [file]);
+    index = 0;
+  } else if (action.type === "replace") {
+    const before = await callTelegramJson(botToken, "getStickerSet", { name: action.setName });
+    const previous = findRemoteSticker(before.stickers, action.current);
+    if (!previous) {
+      throw new Error("Sticker changed since planning. Refresh the sync plan before replacing it.");
     }
-    assertStickerFormat(sticker, label);
-    if (hasCustomEmojiId(sticker)) {
-      return sticker;
+    index = before.stickers.indexOf(previous);
+    await callTelegramMultipart(botToken, "replaceStickerInSet", {
+      ...fields, old_sticker: previous.file_id, sticker,
+    }, [file]);
+  } else {
+    await callTelegramMultipart(botToken, "addStickerToSet", { ...fields, sticker }, [file]);
+  }
+
+  // Telegram can report a successful add without appending anything. Never
+  // assign the previous last sticker to the new icon in that case.
+  for (let attempt = 0; attempt <= CUSTOM_EMOJI_READY_RETRIES; attempt += 1) {
+    const set = await callTelegramJson(botToken, "getStickerSet", { name: action.setName });
+    const expectedCount = action.type === "create" ? 1 : count + Number(action.type === "add");
+    const result = set.stickers?.length === expectedCount ? set.stickers[index] : null;
+    if (hasCustomEmojiId(result) && result.custom_emoji_id !== action.current?.customEmojiId) {
+      assertStickerFormat(result, action.icon.name);
+      return { sticker: result, size: expectedCount };
     }
     if (attempt < CUSTOM_EMOJI_READY_RETRIES) {
       await delay(CUSTOM_EMOJI_READY_DELAY_MS);
     }
   }
-
-  fail(`Telegram did not return custom_emoji_id for ${label}; refusing to write an empty SDK emoji id.`);
+  throw new Error(`Missing new custom_emoji_id at position ${index} for ${action.icon.name}. KV was not updated.`);
 }
 
 function hasCustomEmojiId(sticker) {
@@ -434,13 +388,13 @@ function buildInputSticker(iconName, attachName) {
 function assertStickerFormat(sticker, iconName) {
   if (stickerFormat === "animated") {
     if (!sticker?.is_animated || sticker?.is_video) {
-      fail(`Telegram returned a non-animated sticker for ${iconName}; refusing to write a raster custom emoji id.`);
+      throw new Error(`Telegram returned a non-animated sticker for ${iconName}; refusing to write a raster custom emoji id.`);
     }
     return;
   }
 
   if (sticker?.is_animated || sticker?.is_video) {
-    fail(`Telegram returned a non-static sticker for ${iconName}; refusing to write a mismatched custom emoji id.`);
+    throw new Error(`Telegram returned a non-static sticker for ${iconName}; refusing to write a mismatched custom emoji id.`);
   }
 }
 
@@ -502,17 +456,37 @@ function renderIconTgs(svg, name) {
       const detail = [result.stderr, result.stdout].map((item) => item?.trim()).filter(Boolean).join("\n");
       errorMessage = `Unable to convert ${name} to TGS with python-lottie${detail ? `:\n${detail}` : "."}`;
     } else {
-      data = readFileSync(outputPath);
-      if (data.length > TGS_MAX_BYTES) {
-        errorMessage = `Unable to convert ${name} to TGS: ${data.length} bytes exceeds Telegram's 64 KB animated sticker limit.`;
-      }
+      data = validateTgs(readFileSync(outputPath));
     }
+  } catch (error) {
+    throw new Error(`Invalid TGS for ${name}: ${error.message}`, { cause: error });
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
   }
 
   if (errorMessage) {
-    fail(errorMessage);
+    throw new Error(errorMessage);
+  }
+  return data;
+}
+
+function validateTgs(data) {
+  assert(data.length <= TGS_MAX_BYTES, `TGS exceeds 64 KiB (${data.length} bytes)`);
+  const json = gunzipSync(data);
+  const animation = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(json));
+  assert(animation?.tgs === 1, "Missing TGS marker");
+  assert(animation.w === 512 && animation.h === 512, "Expected a 512x512 canvas");
+  assert(animation.fr === 60, "Expected 60 fps");
+  const frames = animation.op - animation.ip;
+  assert(Number.isFinite(animation.ip) && Number.isFinite(animation.op) && frames > 0 && frames <= 180,
+    "Invalid TGS duration");
+  assert(Array.isArray(animation.layers) && animation.layers.length > 0, "TGS contains no layers");
+  // Trim whitespace in large Lottie payloads without changing the artwork.
+  if (json.length > TGS_MAX_BYTES) {
+    const compact = gzipSync(JSON.stringify(animation), { level: 9 });
+    if (compact.length < data.length) {
+      return compact;
+    }
   }
   return data;
 }
@@ -688,26 +662,12 @@ async function getRemoteSetState(botToken, sets, { botUsername, setBase, setTitl
 async function tryGetRemoteSet(botToken, setName) {
   try {
     return await callTelegramJson(botToken, "getStickerSet", { name: setName });
-  } catch {
-    return null;
-  }
-}
-
-async function getRemoteSetCounts(botToken, sets) {
-  const counts = new Map();
-  for (const set of sets || []) {
-    try {
-      const remoteSet = await tryGetRemoteSet(botToken, set.name);
-      if (!remoteSet) {
-        counts.set(set.name, 0);
-        continue;
-      }
-      counts.set(set.name, remoteSet.stickers?.length || 0);
-    } catch {
-      counts.set(set.name, 0);
+  } catch (error) {
+    if (error.name === "TelegramApiError" && error.status === 400 && /STICKERSET_INVALID|sticker set not found/iu.test(error.message)) {
+      return null;
     }
+    throw error;
   }
-  return counts;
 }
 
 function summarizeSets(manifest) {
@@ -922,10 +882,6 @@ function createTelegramApiError(method, message, { status, retryAfter }) {
   error.status = status;
   error.retryAfter = retryAfter;
   return error;
-}
-
-function isTelegramStickerAlreadyDeletedError(error) {
-  return error?.name === "TelegramApiError" && String(error.message || "").includes("STICKER_ALREADY_DELETED");
 }
 
 function buildSetName(base, botUsername, index) {
@@ -1271,36 +1227,38 @@ function runSelfTest() {
     is_animated: stickerFormat === "animated",
     is_video: false,
   };
-  const inferredManifest = refreshManifestFromRemote(normalizeManifest({}), sourceIcons.slice(0, 1), {
-    sets: [{ name: oldSetName, title: "Old SDK Icons" }],
-    stickersBySet: new Map([[oldSetName, [currentFormatSticker]]]),
+  const saved = {
+    setName: currentSetName, stickerFileId: "expired_file", customEmojiId: "remote_custom", sha256: "1",
+  };
+  const resume = (icons, stickers) => buildSyncPlan({
+    sourceIcons: sourceIcons.slice(0, 3),
+    manifest: { sets: [{ name: currentSetName }], icons },
+    remoteSetStickers: new Map([[currentSetName, stickers]]),
+    remoteCounts: new Map([[currentSetName, stickers.length]]),
+    botUsername: "examplebot", setBase: currentSetBase, setTitle: "Test",
   });
-  assert(inferredManifest.icons.ic_lib_test_000.sha256 === "", "remote order inferences are marked stale");
-
-  const preservedManifest = refreshManifestFromRemote(normalizeManifest({
-    sets: [{ name: oldSetName, title: "Old SDK Icons" }],
-    icons: {
-      ic_lib_test_000: {
-        setName: oldSetName,
-        stickerFileId: "manifest_file",
-        customEmojiId: "manifest_custom",
-        sha256: "manifest_hash",
-      },
-    },
-  }), sourceIcons.slice(0, 1), {
-    sets: [{ name: oldSetName, title: "Old SDK Icons" }],
-    stickersBySet: new Map([[oldSetName, [currentFormatSticker]]]),
-  });
-  assert(preservedManifest.icons.ic_lib_test_000.stickerFileId === "manifest_file", "remote order refresh does not overwrite existing manifest mappings");
-
-  assert(
-    isTelegramStickerAlreadyDeletedError(createTelegramApiError("deleteStickerFromSet", "Bad Request: STICKER_ALREADY_DELETED", { status: 400, retryAfter: 0 })),
-    "deleted sticker replace errors are detected",
-  );
-  assert(
-    !isTelegramStickerAlreadyDeletedError(createTelegramApiError("addStickerToSet", "Bad Request: wrong file type", { status: 400, retryAfter: 0 })),
-    "unrelated Telegram errors are not swallowed",
-  );
+  const resumed = resume({ ic_lib_test_001: saved }, [currentFormatSticker]);
+  assert(resumed.actions.map((action) => action.type).join() === "add,keep,add",
+    "missing icons before and after a checkpoint do not replace its sticker");
+  assert(resumed.actions[1].current.stickerFileId === "remote_file", "custom emoji id survives file id changes");
+  const changed = resume({ ic_lib_test_001: { ...saved, sha256: "old" } }, [currentFormatSticker]);
+  assert(changed.actions.map((action) => action.type).join() === "add,replace,add",
+    "only the changed icon replaces its own sticker");
+  assert(resume({}, [currentFormatSticker]).actions.every((action) => action.type === "add"),
+    "unmapped remote stickers are never claimed by position");
+  assert(resume({ ic_lib_test_001: saved }, []).actions.every((action) => action.type === "add"),
+    "a missing remote checkpoint is not kept");
+  const valid = { tgs: 1, w: 512, h: 512, fr: 60, ip: 0, op: 60, layers: [{ ty: 4 }] };
+  const encode = (fields) => gzipSync(JSON.stringify({ ...valid, ...fields }));
+  validateTgs(encode({}));
+  const padded = gzipSync(" ".repeat(TGS_MAX_BYTES) + JSON.stringify(valid));
+  assert(gunzipSync(validateTgs(padded)).toString() === JSON.stringify(valid), "compact TGS keeps animation data");
+  throws(() => validateTgs(Buffer.alloc(TGS_MAX_BYTES + 1)), /64 KiB/u);
+  throws(() => validateTgs(Buffer.from("invalid gzip")));
+  throws(() => validateTgs(gzipSync("invalid json")), SyntaxError);
+  for (const invalid of [{ tgs: 0 }, { w: 128 }, { h: 100 }, { fr: 30 }, { op: 181 }, { ip: 60 }, { layers: [] }]) {
+    throws(() => validateTgs(encode(invalid)));
+  }
   assert(hasCustomEmojiId({ custom_emoji_id: "remote_custom" }), "non-empty custom emoji ids are accepted");
   assert(!hasCustomEmojiId({ custom_emoji_id: "" }), "empty custom emoji ids are rejected");
 
